@@ -3,9 +3,10 @@
  * Manages Pinia stores in the Main process and handles IPC communication
  */
 
-import type {IpcMainInvokeEvent} from 'electron';
+import type {IpcMainInvokeEvent, WebContents} from 'electron';
 import {BrowserWindow, ipcMain} from 'electron';
-import {createPinia, type Pinia, type StateTree, type Store as PiniaStore} from 'pinia';
+import {nextTick} from 'vue';
+import {createPinia, MutationType, type Pinia, type StateTree, type Store as PiniaStore} from 'pinia';
 import Store from 'electron-store';
 import type {
   PersistOptions,
@@ -18,15 +19,13 @@ import {IPC_CHANNELS} from '../types';
 import {createDebugLogger, type DebugLogger, formatPatchForDebug, formatStateForDebug} from '../debug';
 import {toRawState} from "../utils/toRawState";
 import {applyPatch} from "../utils/applyPatch";
-import diff from 'microdiff';
+import {applyStateChange, createStateChange} from "../utils/stateChange";
 import type {MainSyncOptions, PiniaWithStores, StoreMetadata} from "./models";
 
 export class MainSync {
   private pinia: Pinia;
   private electronStore: Store<Record<string, StateTree>>;
   private storeMetadata = new Map<string, StoreMetadata>();
-  private processingTransactions = new Set<string>();
-  private readonly MAX_TRANSACTION_HISTORY = 100;
   private debug: DebugLogger;
 
   constructor(options: MainSyncOptions = {}) {
@@ -63,7 +62,7 @@ export class MainSync {
     const persistConfig = this.normalizePersistOptions(options.persist);
 
     // Initialize previous state for diffing
-    let previousState = toRawState(store.$state);
+    const previousState = toRawState(store.$state);
 
     this.storeMetadata.set(storeId, {
       persist: persistConfig,
@@ -79,65 +78,51 @@ export class MainSync {
         this.debug.verbose(`Loading persisted state for ${storeId}:`, formatStateForDebug(persistedState));
         // Use applyPatch to replace top-level keys (handles deletions correctly)
         applyPatch(store, persistedState);
-        previousState = toRawState(store.$state);
-        this.storeMetadata.get(storeId)!.previousState = previousState;
+        this.storeMetadata.get(storeId)!.previousState = toRawState(store.$state);
       } else {
         this.debug.verbose(`No persisted state found for ${storeId}`);
       }
     }
 
     // Subscribe to store changes
-    store.$subscribe((_mutation, state) => {
-      this.debug.verbose(`Store ${storeId} changed:`, formatStateForDebug(state));
-
-      // Serialize state to plain object
-      const serializedState = toRawState(state);
-
-      // Get metadata for previousState
-      const metadata = this.storeMetadata.get(storeId);
-      if (!metadata) {
-        this.debug.warn(`Store metadata not found for ${storeId}`);
-        return;
+    store.$subscribe((mutation) => {
+      this.publishChanges(storeId, store);
+      // Pinia does not report direct changes made in the same tick as a $patch, so look again
+      if (mutation.type !== MutationType.direct) {
+        void nextTick(() => this.publishChanges(storeId, store));
       }
-
-      // Calculate patch using microdiff (only send changed top-level keys)
-      const differences = diff(metadata.previousState, serializedState);
-
-      if (differences.length === 0) {
-        this.debug.verbose(`No changes detected for ${storeId}, skipping broadcast`);
-        return;
-      }
-
-      // Build patch with complete top-level values for changed keys
-      const patch: Partial<StateTree> = {};
-      for (const change of differences) {
-        if (change.path.length === 0) {
-          // Root-level change - should not happen normally
-          this.debug.verbose(`Root-level change detected for ${storeId}, broadcasting full state`);
-          Object.assign(patch, serializedState);
-          break;
-        }
-        const topLevelKey = change.path[0];
-        if (typeof topLevelKey === 'string' || typeof topLevelKey === 'number') {
-          patch[topLevelKey] = serializedState[topLevelKey];
-        }
-      }
-
-      // Update previousState for next diff
-      metadata.previousState = serializedState;
-
-      // Persist if enabled
-      if (persistConfig) {
-        const key = persistConfig.key ?? storeId;
-        this.electronStore.set(key, serializedState);
-        this.debug.verbose(`Persisted state for ${storeId} to key: ${key}`);
-      }
-
-      // Broadcast patch to all renderer processes
-      this.broadcastStateUpdate(storeId, patch);
     }, {detached: true});
 
     this.debug.debug(`Store ${storeId} registered successfully (persist: ${!!persistConfig})`);
+  }
+
+  /**
+   * Persist and broadcast everything that changed in a store since the last call
+   */
+  private publishChanges(storeId: string, store: PiniaStore): void {
+    const metadata = this.storeMetadata.get(storeId);
+    if (!metadata) {
+      this.debug.warn(`Store metadata not found for ${storeId}`);
+      return;
+    }
+
+    const serializedState = toRawState(store.$state);
+    const change = createStateChange(metadata.previousState, serializedState);
+    if (!change) {
+      this.debug.verbose(`No changes detected for ${storeId}, skipping broadcast`);
+      return;
+    }
+
+    this.debug.verbose(`Store ${storeId} changed:`, formatStateForDebug(serializedState));
+    metadata.previousState = serializedState;
+
+    if (metadata.persist) {
+      const key = metadata.persist.key ?? storeId;
+      this.electronStore.set(key, serializedState);
+      this.debug.verbose(`Persisted state for ${storeId} to key: ${key}`);
+    }
+
+    this.broadcastStateUpdate(storeId, change.patch);
   }
 
   /**
@@ -185,27 +170,16 @@ export class MainSync {
     // Handle state patches from renderers
     ipcMain.handle(
       IPC_CHANNELS.STATE_PATCH,
-      async (_event: IpcMainInvokeEvent, message: StatePatchMessage): Promise<void> => {
+      async (event: IpcMainInvokeEvent, message: StatePatchMessage): Promise<void> => {
         this.debug.debug(`IPC handler called: STATE_PATCH for store: ${message.storeId}, transaction: ${message.transactionId}`);
         this.debug.verbose(`Patch data:`, formatPatchForDebug(message.patch));
 
-        const store = (this.pinia as PiniaWithStores)._s.get(message.storeId);
-
-        if (!store) {
-          this.debug.warn(`Store "${message.storeId}" not found in Main process`);
-          return;
-        }
-
-        // Mark transaction as being processed to prevent echo
-        this.addTransaction(message.transactionId);
-
-        try {
-          // Apply patch to main store using applyPatch to handle deletions correctly
-          applyPatch(store, message.patch);
-          this.debug.debug(`Successfully applied patch to store: ${message.storeId}`);
-        } catch (error) {
-          this.debug.error(`Failed to patch store "${message.storeId}":`, error);
-        }
+        const state = this.applyRendererPatch(message);
+        this.confirmPatch(event.sender, {
+          storeId: message.storeId,
+          state,
+          transactionId: message.transactionId,
+        });
       }
     );
     this.debug.debug(`IPC handler registered: ${IPC_CHANNELS.STATE_PATCH}`);
@@ -213,32 +187,55 @@ export class MainSync {
     this.debug.debug('IPC handlers setup complete');
   }
 
-  private addTransaction(id: string) {
-    this.processingTransactions.add(id);
-    // Rotating buffer Logic
-    if (this.processingTransactions.size > this.MAX_TRANSACTION_HISTORY) {
-      const first = this.processingTransactions.values().next().value;
-      if (first) this.processingTransactions.delete(first);
+  /**
+   * Apply a patch from a renderer.
+   *
+   * @returns the values the renderer has not received as a broadcast
+   */
+  private applyRendererPatch({storeId, patch, paths}: StatePatchMessage): Partial<StateTree> {
+    const store = (this.pinia as PiniaWithStores)._s.get(storeId);
+    if (!store) {
+      // The store lives in the renderer only, so the renderer is right about its state
+      this.debug.warn(`Store "${storeId}" not found in Main process`);
+      return patch;
     }
-    // Long fallback timeout
-    setTimeout(() => this.processingTransactions.delete(id), 5000);
+
+    try {
+      if (paths) {
+        store.$patch((state: StateTree) => applyStateChange(state, {patch, paths}));
+      } else {
+        applyPatch(store, patch);
+      }
+      this.debug.debug(`Successfully applied patch to store: ${storeId}`);
+    } catch (error) {
+      this.debug.error(`Failed to patch store "${storeId}":`, error);
+    }
+
+    if (this.storeMetadata.has(storeId)) return {};
+
+    // Changes of unregistered stores are not broadcast
+    const state = toRawState(store.$state);
+    return Object.fromEntries(Object.keys(patch).map((key) => [key, state[key]]));
+  }
+
+  /**
+   * Tell a renderer that its patch is applied.
+   *
+   * Uses the same channel as the broadcasts: only there is it certain to arrive after
+   * everything Main sent before it applied the patch.
+   */
+  private confirmPatch(sender: WebContents, message: StateUpdateMessage): void {
+    if (sender.isDestroyed()) return;
+    sender.send(IPC_CHANNELS.STATE_UPDATED, message);
   }
 
   /**
    * Broadcast state update to all renderer processes
    */
-  private broadcastStateUpdate(
-    storeId: string,
-    state: StateTree,
-    transactionId?: string
-  ): void {
-    this.debug.verbose(`Broadcasting state update for store: ${storeId}`, transactionId ? `(transaction: ${transactionId})` : '');
+  private broadcastStateUpdate(storeId: string, state: StateTree): void {
+    this.debug.verbose(`Broadcasting state update for store: ${storeId}`);
 
-    const message: StateUpdateMessage = {
-      storeId,
-      state,
-      transactionId,
-    };
+    const message: StateUpdateMessage = {storeId, state};
 
     // Send to all browser windows
     const windows = BrowserWindow.getAllWindows();

@@ -50,6 +50,11 @@ vi.mock('electron-store', () => {
   };
 });
 
+/** An IPC event from a window that is still open */
+function createIpcEvent() {
+  return {sender: {isDestroyed: vi.fn(() => false), send: vi.fn()}};
+}
+
 describe('MainSync', () => {
   let mainSync: MainSync;
   let pinia: ReturnType<typeof createPinia>;
@@ -246,7 +251,7 @@ describe('MainSync', () => {
       const handler = ipcHandlers.get(IPC_CHANNELS.STATE_PULL);
       expect(handler).toBeDefined();
 
-      const response = await handler!({}, {storeId: 'test'});
+      const response = await handler!(createIpcEvent(), {storeId: 'test'});
       expect(response).toEqual({
         storeId: 'test',
         state: {count: 42},
@@ -257,7 +262,7 @@ describe('MainSync', () => {
       const handler = ipcHandlers.get(IPC_CHANNELS.STATE_PULL);
       expect(handler).toBeDefined();
 
-      const response = await handler!({}, {storeId: 'nonexistent'});
+      const response = await handler!(createIpcEvent(), {storeId: 'nonexistent'});
       expect(response).toEqual({
         storeId: 'nonexistent',
         state: null,
@@ -277,13 +282,67 @@ describe('MainSync', () => {
       const handler = ipcHandlers.get(IPC_CHANNELS.STATE_PATCH);
       expect(handler).toBeDefined();
 
-      await handler!({}, {
+      await handler!(createIpcEvent(), {
         storeId: 'test',
         patch: {count: 100},
         transactionId: 'test-tx-123',
       });
 
       expect(store.$state.count).toBe(100);
+    });
+
+    it('should confirm a patch to its sender after the broadcast', async () => {
+      const {BrowserWindow} = await import('electron');
+      const event = createIpcEvent();
+      vi.mocked(BrowserWindow.getAllWindows).mockReturnValueOnce([
+        {isDestroyed: () => false, webContents: event.sender},
+      ] as unknown as ReturnType<typeof BrowserWindow.getAllWindows>);
+      const store = defineStore('test', {state: () => ({count: 0})})(pinia);
+      mainSync.registerStore('test', store);
+
+      await ipcHandlers.get(IPC_CHANNELS.STATE_PATCH)!(event, {
+        storeId: 'test',
+        patch: {count: 1},
+        transactionId: 'tx-1',
+      });
+
+      expect(event.sender.send.mock.calls.map(([, message]) => message)).toEqual([
+        {storeId: 'test', state: {count: 1}},
+        {storeId: 'test', state: {}, transactionId: 'tx-1'},
+      ]);
+    });
+
+    it('should confirm a patch that changes nothing', async () => {
+      const event = createIpcEvent();
+      const store = defineStore('test', {state: () => ({count: 1})})(pinia);
+      mainSync.registerStore('test', store);
+
+      await ipcHandlers.get(IPC_CHANNELS.STATE_PATCH)!(event, {
+        storeId: 'test',
+        patch: {count: 1},
+        transactionId: 'tx-1',
+      });
+
+      expect(event.sender.send).toHaveBeenCalledExactlyOnceWith(
+        IPC_CHANNELS.STATE_UPDATED,
+        {storeId: 'test', state: {}, transactionId: 'tx-1'}
+      );
+    });
+
+    it('should apply a patch even if its window closed meanwhile', async () => {
+      const event = createIpcEvent();
+      event.sender.isDestroyed.mockReturnValue(true);
+      const store = defineStore('test', {state: () => ({count: 0})})(pinia);
+      mainSync.registerStore('test', store);
+
+      await ipcHandlers.get(IPC_CHANNELS.STATE_PATCH)!(event, {
+        storeId: 'test',
+        patch: {count: 1},
+        transactionId: 'tx-1',
+      });
+
+      expect(store.count).toBe(1);
+      expect(event.sender.send).not.toHaveBeenCalled();
     });
 
     it('should warn when patching non-existent store', async () => {
@@ -293,7 +352,7 @@ describe('MainSync', () => {
       expect(handler).toBeDefined();
 
       // Should not throw when store doesn't exist
-      await expect(handler!({}, {
+      await expect(handler!(createIpcEvent(), {
         storeId: 'nonexistent',
         patch: {count: 100},
         transactionId: 'test-tx-123',
@@ -405,7 +464,7 @@ describe('MainSync', () => {
 
       // Send a patch with a transaction ID (simulating renderer)
       const handler = ipcHandlers.get(IPC_CHANNELS.STATE_PATCH);
-      await handler!({}, {
+      await handler!(createIpcEvent(), {
         storeId: 'test',
         patch: {count: 100},
         transactionId: 'renderer-tx-123',
@@ -630,7 +689,7 @@ describe('MainSync', () => {
         expect(handler).toBeDefined();
 
         // Simulate renderer sending partial patch
-        await handler!({}, {
+        await handler!(createIpcEvent(), {
           storeId: 'settings-ipc-test',
           patch: {
             settings: {
@@ -667,7 +726,7 @@ describe('MainSync', () => {
         const handler = ipcHandlers.get(IPC_CHANNELS.STATE_PATCH);
 
         // Simulate adding item via IPC
-        await handler!({}, {
+        await handler!(createIpcEvent(), {
           storeId: 'items-ipc-test',
           patch: {
             items: [
@@ -1204,7 +1263,7 @@ describe('MainSync', () => {
         const handler = ipcHandlers.get(IPC_CHANNELS.STATE_PATCH);
 
         // Simulate renderer sending deeply nested patch
-        await handler!({}, {
+        await handler!(createIpcEvent(), {
           storeId: 'extreme-nesting-ipc-test',
           patch: {
             data: {
@@ -1268,7 +1327,7 @@ describe('MainSync', () => {
         expect(handler).toBeDefined();
 
         // Simulate renderer sending patch with city removed
-        await handler!({}, {
+        await handler!(createIpcEvent(), {
           storeId: 'user-delete-nested-test',
           patch: {
             user: {
@@ -1317,7 +1376,7 @@ describe('MainSync', () => {
         const handler = ipcHandlers.get(IPC_CHANNELS.STATE_PATCH);
 
         // Simulate renderer sending patch without advanced object
-        await handler!({}, {
+        await handler!(createIpcEvent(), {
           storeId: 'settings-delete-object-test',
           patch: {
             settings: {
@@ -1353,7 +1412,7 @@ describe('MainSync', () => {
         const handler = ipcHandlers.get(IPC_CHANNELS.STATE_PATCH);
 
         // Simulate renderer sending patch with item 2 removed
-        await handler!({}, {
+        await handler!(createIpcEvent(), {
           storeId: 'todos-delete-item-test',
           patch: {
             todos: [
@@ -1413,7 +1472,7 @@ describe('MainSync', () => {
         const handler = ipcHandlers.get(IPC_CHANNELS.STATE_PATCH);
 
         // Simulate renderer sending patch with metadata removed from task
-        await handler!({}, {
+        await handler!(createIpcEvent(), {
           storeId: 'projects-deep-delete-test',
           patch: {
             projects: [

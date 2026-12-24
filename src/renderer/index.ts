@@ -3,12 +3,14 @@
  * Synchronizes local store changes with Main process and receives updates
  */
 
-import type {PiniaPluginContext, StateTree} from 'pinia';
-import diff from 'microdiff';
+import {MutationType, type PiniaPluginContext, type StateTree} from 'pinia';
+import {nextTick} from 'vue';
 import type {PiniaSyncAPI, StateUpdateMessage, SyncStoreOptions} from '../types';
 import {createDebugLogger, formatPatchForDebug, formatStateForDebug} from '../debug';
 import {toRawState} from "../utils/toRawState";
 import {applyPatch} from "../utils/applyPatch";
+import {createStateChange} from "../utils/stateChange";
+import {createOptimisticState} from "./optimisticState";
 import type {RendererSyncOptions} from "./models";
 
 /**
@@ -16,39 +18,6 @@ import type {RendererSyncOptions} from "./models";
  */
 function generateTransactionId(): string {
   return `${Date.now()}-${Math.random().toString(36).substring(2, 11)}`;
-}
-
-/**
- * Build patch using microdiff to detect which top-level keys changed.
- * Returns complete top-level values for changed keys (not merged, but replaced on receiver side).
- */
-function buildPatch(
-  oldState: StateTree,
-  newState: StateTree
-): Partial<StateTree> {
-  const differences = diff(oldState, newState);
-
-  if (differences.length === 0) {
-    return {};
-  }
-
-  const patch: Partial<StateTree> = {};
-
-  for (const change of differences) {
-    if (change.path.length === 0) {
-      // Root-level change - return entire state
-      return newState;
-    }
-
-    // Get the top-level key that changed
-    const topLevelKey = change.path[0];
-    if (typeof topLevelKey === 'string' || typeof topLevelKey === 'number') {
-      // Include the entire top-level property (will be replaced, not merged)
-      patch[topLevelKey] = newState[topLevelKey];
-    }
-  }
-
-  return patch;
 }
 
 /**
@@ -78,8 +47,6 @@ export function createRendererSync(options: RendererSyncOptions = {}) {
 
   debug.debug('Pinia sync API found');
 
-  const processingTransactions = new Set<string>();
-
   return function rendererSyncPlugin(context: PiniaPluginContext) {
     const {store} = context;
     debug.debug(`Initializing sync for store: ${store.$id}`);
@@ -87,8 +54,53 @@ export function createRendererSync(options: RendererSyncOptions = {}) {
     // Track if we're currently applying a remote update
     let isApplyingRemoteUpdate = false;
 
-    // Track previous state for efficient diffing
+    // State at the last comparison. Everything that differs from it is a local change.
     let previousState: StateTree = toRawState(store.$state);
+
+    const optimisticState = createOptimisticState(previousState);
+
+    /**
+     * Send everything that changed locally since the last comparison to Main
+     */
+    const sendLocalChanges = () => {
+      const serializedState = toRawState(store.$state);
+      const change = createStateChange(previousState, serializedState);
+      previousState = serializedState;
+
+      if (!change) {
+        debug.verbose(`No changes detected for ${store.$id}, skipping sync`);
+        return;
+      }
+
+      debug.verbose(`Calculated patch for ${store.$id}:`, formatPatchForDebug(change.patch));
+
+      const transactionId = generateTransactionId();
+      debug.debug(`Syncing patch to Main (transaction: ${transactionId})`);
+      optimisticState.addPending(transactionId, change);
+
+      api.patchState(store.$id, change.patch, transactionId, change.paths).catch((error: unknown) => {
+        debug.error(`Failed to sync state for store "${store.$id}":`, error);
+        optimisticState.keepUnconfirmed(transactionId);
+      });
+    };
+
+    /**
+     * Bring the store in line with Main, keeping local changes Main does not know yet
+     */
+    const showCurrentState = () => {
+      // Pick up changes made since the last comparison, they would be overwritten otherwise
+      sendLocalChanges();
+
+      const nextState = optimisticState.current();
+      const change = createStateChange(previousState, nextState);
+      if (!change) return;
+
+      isApplyingRemoteUpdate = true;
+      // The store changes its values in place, so it gets its own copy
+      applyPatch(store, structuredClone(change.patch));
+      isApplyingRemoteUpdate = false;
+      previousState = nextState;
+    };
 
     /**
      * Pull initial state from Main process
@@ -100,12 +112,8 @@ export function createRendererSync(options: RendererSyncOptions = {}) {
 
         if (state !== null) {
           debug.verbose(`Received initial state for ${store.$id}:`, formatStateForDebug(state));
-          // Apply state without triggering sync back to Main
-          // Use applyPatch to replace top-level keys (handles deletions correctly)
-          isApplyingRemoteUpdate = true;
-          applyPatch(store, state);
-          previousState = toRawState(store.$state);
-          isApplyingRemoteUpdate = false;
+          optimisticState.confirmInitial(state);
+          showCurrentState();
           debug.debug(`Successfully initialized state for store: ${store.$id}`);
         } else {
           debug.debug(`No initial state available for store: ${store.$id}`);
@@ -120,47 +128,19 @@ export function createRendererSync(options: RendererSyncOptions = {}) {
      */
     const subscribeToLocalChanges = () => {
       debug.debug(`Subscribing to local changes for store: ${store.$id}`);
-      store.$subscribe((_mutation, state) => {
-        // Skip if we're applying a remote update
+      store.$subscribe((mutation) => {
+        // Pinia does not report direct changes made in the same tick as a $patch, so look again
+        if (mutation.type !== MutationType.direct) {
+          void nextTick(sendLocalChanges);
+        }
+
         if (isApplyingRemoteUpdate) {
           debug.verbose(`Skipping sync for ${store.$id} (applying remote update)`);
           return;
         }
 
         debug.verbose(`Local state changed for ${store.$id}`);
-
-        // Serialize current state
-        const serializedState = toRawState(state);
-
-        // Build patch using microdiff (only send changed top-level keys)
-        const patch = buildPatch(previousState, serializedState);
-
-        // Update previous state for next diff
-        previousState = serializedState;
-
-        // Skip if no changes detected
-        if (Object.keys(patch).length === 0) {
-          debug.verbose(`No changes detected for ${store.$id}, skipping sync`);
-          return;
-        }
-
-        debug.verbose(`Calculated patch for ${store.$id}:`, formatPatchForDebug(patch));
-
-        const transactionId = generateTransactionId();
-        debug.debug(`Syncing patch to Main (transaction: ${transactionId})`);
-
-        // Track this transaction to prevent echo
-        processingTransactions.add(transactionId);
-
-        // Send patch to Main
-        api.patchState(store.$id, patch, transactionId).catch((error: unknown) => {
-          debug.error(`Failed to sync state for store "${store.$id}":`, error);
-        }).finally(() => {
-          // Clean up after a delay
-          setTimeout(() => {
-            processingTransactions.delete(transactionId);
-          }, 100);
-        });
+        sendLocalChanges();
       }, {detached: true});
     };
 
@@ -176,22 +156,12 @@ export function createRendererSync(options: RendererSyncOptions = {}) {
           return;
         }
 
-        debug.verbose(`Received remote update for ${store.$id}`, message.transactionId ? `(transaction: ${message.transactionId})` : '');
-
-        // Skip if this update was triggered by our own transaction
-        if (message.transactionId && processingTransactions.has(message.transactionId)) {
-          debug.verbose(`Skipping echo update for ${store.$id} (transaction: ${message.transactionId})`);
-          return;
-        }
-
-        debug.verbose(`Applying remote state to ${store.$id}:`, formatStateForDebug(message.state));
-
-        // Apply remote state using applyPatch to replace top-level keys (handles deletions correctly)
-        isApplyingRemoteUpdate = true;
-        applyPatch(store, message.state);
-        previousState = toRawState(store.$state);
-        isApplyingRemoteUpdate = false;
-
+        debug.verbose(
+          `Received remote update for ${store.$id}${message.transactionId ? ` (transaction: ${message.transactionId})` : ''}:`,
+          formatStateForDebug(message.state)
+        );
+        optimisticState.confirm(message.state, message.transactionId);
+        showCurrentState();
         debug.debug(`Successfully applied remote update to store: ${store.$id}`);
       });
     };

@@ -7,8 +7,9 @@
  */
 
 import { test, expect, _electron as electron } from '@playwright/test';
+import { build } from 'esbuild';
 import { join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -40,6 +41,31 @@ async function waitForPiniaSync(page: any) {
   await page.waitForTimeout(200);
 }
 
+
+// Bundle the real renderer plugin and a Pinia store into a page
+async function buildStorePage(appDir: string, storeDefinition: string) {
+  await build({
+    stdin: {
+      contents: `
+import { createApp } from 'vue';
+import { createPinia, defineStore } from 'pinia';
+import { createRendererSync } from './dist/renderer/index.js';
+${storeDefinition}
+const pinia = createPinia();
+createApp({}).use(pinia);
+pinia.use(createRendererSync());
+window.testStore = useTestStore(pinia);
+`,
+      resolveDir: ROOT_DIR,
+    },
+    bundle: true,
+    outfile: join(appDir, 'store-page.js'),
+    define: { 'process.env.NODE_ENV': '"production"' },
+  });
+  const pagePath = join(appDir, 'store-page.html');
+  writeFileSync(pagePath, '<script src="store-page.js"></script>');
+  return pathToFileURL(pagePath).href;
+}
 
 async function waitForWindows(app: any, count: number) {
   const deadline = Date.now() + 5000;
@@ -631,6 +657,58 @@ const useTestStore = defineStore('test', {
         return await window.piniaSync.pullState('test');
       });
       expect(renderer1State.sharedValue).toBe(999);
+    } finally {
+      await electronApp.close();
+    }
+  });
+  test('should keep everything typed while a busy Main process changes the same object', async () => {
+    const storeDefinition = `
+const useTestStore = defineStore('test', {
+  state: () => ({
+    data: { notes: '', assets: {} }
+  })
+});
+`;
+    const text = 'Licht aus, Vorhang auf und dann der Donner.';
+    const appDir = createSyncTestApp('busy-main', storeDefinition, { windowCount: 2 });
+    const pageUrl = await buildStorePage(appDir, storeDefinition);
+    const electronApp = await electron.launch(getElectronLaunchArgs(join(appDir, 'src', 'main.js')));
+
+    try {
+      const [typing, watching] = await waitForWindows(electronApp, 2);
+      for (const page of [typing, watching]) {
+        await page.goto(pageUrl);
+        await waitForPiniaSync(page);
+      }
+
+      // Main is blocked for 150 ms at a time, longer than any pause between two letters
+      await electronApp.evaluate(() => {
+        const block = () => {
+          const end = Date.now() + 150;
+          while (Date.now() < end) { /* busy */ }
+        };
+        const timer = setInterval(block, 20);
+        setTimeout(() => clearInterval(timer), 3000);
+      });
+
+      await typing.evaluate(async (letters: string) => {
+        for (const [index, letter] of [...letters].entries()) {
+          window.testStore.data.notes += letter;
+          if (index % 10 === 0) {
+            window.testHelpers.setMainState({ data: { assets: { ['asset' + index]: 'file' } } });
+          }
+          await new Promise(resolve => setTimeout(resolve, 30));
+        }
+      }, text);
+
+      const expected = {
+        notes: text,
+        assets: { asset0: 'file', asset10: 'file', asset20: 'file', asset30: 'file', asset40: 'file' },
+      };
+      const readStore = () => JSON.parse(JSON.stringify(window.testStore.data));
+      await expect.poll(async () => (await typing.evaluate(() => window.testHelpers.getMainState())).data, { timeout: 15000 }).toEqual(expected);
+      await expect.poll(() => typing.evaluate(readStore)).toEqual(expected);
+      await expect.poll(() => watching.evaluate(readStore)).toEqual(expected);
     } finally {
       await electronApp.close();
     }

@@ -12,7 +12,7 @@
 - 💾 **Persistent Storage**: Selective persistence to disk using `electron-store`
 - 🔒 **Type-Safe**: Full TypeScript support with strict mode
 - 🚀 **Zero Config**: Works out of the box with sensible defaults
-- 🔁 **Echo Prevention**: Intelligent transaction tracking prevents infinite loops
+- 🔁 **No Lost Edits**: Changes made while another one is still on its way are kept, however slow the Main process is
 - 📦 **Dual Package**: ESM and CommonJS builds (~4 KB per module)
 - ⚡ **Performance**: Efficient diffing with `microdiff` minimizes data transfer
 
@@ -507,10 +507,19 @@ pinia.use(createRendererSync({
 ### Synchronization Flow
 
 1. **Initialization**: When a renderer process starts, it pulls the current state from the Main process
-2. **Renderer → Main**: When state changes in a renderer, a patch is sent to the Main process
-3. **Main Processing**: Main process applies the patch and optionally persists to disk
+2. **Renderer → Main**: When state changes in a renderer, a patch is sent to the Main process, together with the paths that changed inside it
+3. **Main Processing**: Main process applies only those paths and optionally persists to disk
 4. **Main → Renderers**: Main process broadcasts the updated state to all renderer processes
-5. **Echo Prevention**: Transaction IDs prevent the originating renderer from applying its own update
+5. **Confirmation**: Main process confirms the patch to the renderer that sent it, using its transaction ID. Until then, the renderer puts its own change on top of every update it receives
+
+### Simultaneous Changes
+
+The Main process decides the order, and every window ends up with its state.
+
+- Changes to different properties are both kept, also inside the same nested object.
+- For the same property, the change that reaches the Main process last wins.
+- An array counts as one value. If two processes change the same array at the same time, the later change wins. Use an object with IDs as keys for lists that several processes edit.
+- A change inside an object that was removed meanwhile is dropped.
 
 ### Architecture
 
