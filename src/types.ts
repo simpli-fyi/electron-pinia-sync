@@ -24,6 +24,21 @@ export const IPC_CHANNELS = {
 } as const;
 
 /**
+ * Keys that lead from the root of a state to a value
+ */
+export type StatePath = readonly string[];
+
+/**
+ * A change of a state
+ */
+export interface StateChange {
+  /** Complete values of the changed top-level keys */
+  patch: Partial<StateTree>;
+  /** The places inside the patch that changed */
+  paths: readonly StatePath[];
+}
+
+/**
  * Message sent from Renderer to Main when state changes
  */
 export interface StatePatchMessage {
@@ -31,8 +46,10 @@ export interface StatePatchMessage {
   storeId: string;
   /** Patch data (partial state) */
   patch: Partial<StateTree>;
-  /** Unique transaction ID to prevent echo loops */
+  /** Unique transaction ID, sent back once Main has applied the patch */
   transactionId: string;
+  /** The places inside the patch that changed. Without them, whole top-level keys are replaced. */
+  paths?: readonly StatePath[];
 }
 
 /**
@@ -41,9 +58,9 @@ export interface StatePatchMessage {
 export interface StateUpdateMessage {
   /** Store ID */
   storeId: string;
-  /** New state */
+  /** New values of the changed top-level keys. Empty if a patch changed nothing. */
   state: StateTree;
-  /** Transaction ID that caused this update (if any) */
+  /** Set for the window whose patch caused this update: Main has applied that patch */
   transactionId?: string;
 }
 
@@ -95,7 +112,12 @@ export interface PiniaSyncAPI {
   /**
    * Send state patch to Main process
    */
-  patchState: (storeId: string, patch: Partial<StateTree>, transactionId: string) => Promise<void>;
+  patchState: (
+    storeId: string,
+    patch: Partial<StateTree>,
+    transactionId: string,
+    paths?: readonly StatePath[]
+  ) => Promise<void>;
 
   /**
    * Subscribe to state updates from Main process

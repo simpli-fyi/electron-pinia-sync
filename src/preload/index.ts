@@ -9,6 +9,7 @@ import type { StateTree } from 'pinia';
 import type {
   PiniaSyncAPI,
   StatePatchMessage,
+  StatePath,
   StateUpdateMessage,
   StatePullRequest,
   StatePullResponse,
@@ -97,7 +98,8 @@ export function exposeElectronPiniaSync(options: PreloadSyncOptions = {}) {
     async patchState(
       storeId: string,
       patch: Partial<StateTree>,
-      transactionId: string
+      transactionId: string,
+      paths?: readonly StatePath[]
     ) {
       logger.verbose(
         `IPC invoke: ${IPC_CHANNELS.STATE_PATCH} for store "${storeId}", transaction: ${transactionId}`
@@ -106,6 +108,7 @@ export function exposeElectronPiniaSync(options: PreloadSyncOptions = {}) {
         storeId,
         patch,
         transactionId,
+        paths,
       };
 
       await ipcRenderer.invoke(IPC_CHANNELS.STATE_PATCH, message);
