@@ -1,3 +1,10 @@
+## [1.3.2](https://github.com/simpli-fyi/electron-pinia-sync/compare/v1.3.1...v1.3.2) (2026-12-24)
+
+
+### Bug Fixes
+
+* keep quick and simultaneous changes under load ([#68](https://github.com/simpli-fyi/electron-pinia-sync/issues/68)) ([625f18e](https://github.com/simpli-fyi/electron-pinia-sync/commit/625f18e69dc14c63a3e42e102af6477feddc1eac))
+
 ## [1.3.1](https://github.com/simpli-fyi/electron-pinia-sync/compare/v1.3.0...v1.3.1) (2026-02-12)
 
 
