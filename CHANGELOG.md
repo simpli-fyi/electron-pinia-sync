@@ -1,3 +1,10 @@
+## [1.3.3](https://github.com/simpli-fyi/electron-pinia-sync/compare/v1.3.2...v1.3.3) (2026-12-24)
+
+
+### Bug Fixes
+
+* limit the pinia peer dependency to version 3 ([#69](https://github.com/simpli-fyi/electron-pinia-sync/issues/69)) ([50dd44c](https://github.com/simpli-fyi/electron-pinia-sync/commit/50dd44c1d78c404139503a69296ad332802ace3e))
+
 ## [1.3.2](https://github.com/simpli-fyi/electron-pinia-sync/compare/v1.3.1...v1.3.2) (2026-12-24)
 
 
