@@ -124,7 +124,7 @@ contextBridge.exposeInMainWorld('testHelpers', {
 import { app, BrowserWindow, ipcMain } from 'electron';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { createPinia, defineStore } from '${ROOT_DIR}/node_modules/pinia/dist/pinia.mjs';
+import { createPinia, defineStore } from 'pinia';
 import { createMainSync } from '${ROOT_DIR}/dist/main/index.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));

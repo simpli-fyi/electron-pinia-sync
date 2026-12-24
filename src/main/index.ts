@@ -7,7 +7,7 @@ import type {IpcMainInvokeEvent, WebContents} from 'electron';
 import {BrowserWindow, ipcMain} from 'electron';
 import {nextTick} from 'vue';
 import {createPinia, MutationType, type Pinia, type StateTree, type Store as PiniaStore} from 'pinia';
-import Store from 'electron-store';
+import ElectronStore from 'electron-store';
 import type {
   PersistOptions,
   StatePatchMessage,
@@ -19,12 +19,15 @@ import {IPC_CHANNELS} from '../types';
 import {createDebugLogger, type DebugLogger, formatPatchForDebug, formatStateForDebug} from '../debug';
 import {toRawState} from "../utils/toRawState";
 import {applyPatch} from "../utils/applyPatch";
+import {resolveDefaultExport} from "../utils/defaultExport";
 import {applyStateChange, createStateChange} from "../utils/stateChange";
 import type {MainSyncOptions, PiniaWithStores, StoreMetadata} from "./models";
 
+const Store = resolveDefaultExport(ElectronStore);
+
 export class MainSync {
   private pinia: Pinia;
-  private electronStore: Store<Record<string, StateTree>>;
+  private electronStore: ElectronStore<Record<string, StateTree>>;
   private storeMetadata = new Map<string, StoreMetadata>();
   private debug: DebugLogger;
 
