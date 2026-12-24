@@ -70,7 +70,7 @@ test.describe('Package Configuration', () => {
     const pkgJson = JSON.parse(readFileSync(join(ROOT_DIR, 'package.json'), 'utf-8'));
 
     expect(pkgJson.peerDependencies.electron).toBeDefined();
-    expect(pkgJson.peerDependencies.pinia).toBe('^3.0.0');
+    expect(pkgJson.peerDependencies.pinia).toBe('^3.0.0 || ^4.0.0');
     expect(pkgJson.peerDependencies.vue).toContain('>=3.5.0');
   });
 

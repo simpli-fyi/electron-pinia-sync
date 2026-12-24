@@ -36,7 +36,7 @@ npm install electron pinia vue
 
 **Required versions**:
 - Electron >= 40
-- Pinia 3.x (4 is not supported yet)
+- Pinia 3.x or 4.x
 - Node.js >= 22.14
 
 **Why?** This keeps the bundle size small and prevents dependency conflicts. You use your own versions of Electron and Pinia.
