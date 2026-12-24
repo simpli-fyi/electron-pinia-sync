@@ -1,3 +1,10 @@
+## [1.3.4](https://github.com/simpli-fyi/electron-pinia-sync/compare/v1.3.3...v1.3.4) (2026-12-24)
+
+
+### Bug Fixes
+
+* support Pinia 4 and repair the CommonJS build of the main module ([#70](https://github.com/simpli-fyi/electron-pinia-sync/issues/70)) ([eefd709](https://github.com/simpli-fyi/electron-pinia-sync/commit/eefd709e6806deac064343b4bbf321b388216267))
+
 ## [1.3.3](https://github.com/simpli-fyi/electron-pinia-sync/compare/v1.3.2...v1.3.3) (2026-12-24)
 
 
